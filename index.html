@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple Web Sequencer</title>
+    <style>
+        body { font-family: sans-serif; margin: 2em; background-color: #f4f4f9; color: #333; }
+        h1 { text-align: center; }
+        .controls { text-align: center; margin-bottom: 20px; }
+        button { font-size: 1em; padding: 10px 15px; margin: 5px; border-radius: 5px; border: 1px solid #ccc; background-color: #fff; cursor: pointer; }
+        button:hover { background-color: #f0f0f0; }
+        button:disabled { background-color: #eee; cursor: not-allowed; }
+        #sequencer-wrapper { width: 100%; overflow-x: auto; border: 1px solid #ccc; background-color: #fff; }
+        #sequencer { display: flex; }
+        .pitch-labels { font-size: 10px; text-align: right; padding-right: 5px; background-color: #f0f0f0; position: sticky; left: 0; z-index: 2; }
+        .pitch-labels div { height: 20px; border-bottom: 1px solid #eee; display: flex; align-items: center; justify-content: flex-end; }
+        .grid-column { border-left: 1px solid #eee; }
+        .grid-column:nth-child(4n + 1) { border-left: 1px solid #ccc; } /* 4拍ごとに太線 */
+        .cell { width: 30px; height: 20px; border-bottom: 1px solid #eee; background-color: #fff; cursor: pointer; box-sizing: border-box; }
+        .cell:hover { background-color: #e0e8ff; }
+        .cell.active { background-color: #4a90e2; position: relative; z-index: 1;}
+        .cell.note-start { border-left: 2px solid #333; }
+    </style>
+</head>
+<body>
+
+    <h1>Simple Web Sequencer 🎹</h1>
+    <div class="controls">
+        <button id="playBtn" disabled>Loading...</button>
+        <button id="stopBtn">⏹ Stop</button>
+        <button id="saveMidiBtn">💾 Save MIDI</button>
+        <button id="addColumnBtn">➕ Add Column</button>
+        <label>BPM: <input type="number" id="bpm" value="120" min="40" max="240"></label>
+    </div>
+
+    <div id="sequencer-wrapper">
+        <div id="sequencer">
+            <div class="pitch-labels" id="pitch-labels"></div>
+            <div id="grid-container" style="display: flex;"></div>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/tone@14.7.77/build/Tone.js"></script>
+    <script src="https://unpkg.com/@tonejs/piano"></script>
+    <script src="https://cdn.jsdelivr.net/npm/midi-writer-js@3.1.1/browser/midiwriter.min.js"></script>
+
+    <script>
+        // --- 設定 ---
+        const PITCHES = ["B5", "A#5", "A5", "G#5", "G5", "F#5", "F5", "E5", "D#5", "D5", "C#5", "C5", "B4", "A#4", "A4", "G#4", "G4", "F#4", "F4", "E4", "D#4", "D4", "C#4", "C4", "B3", "A#3", "A3", "G#3", "G3", "F#3", "F3", "E3", "D#3", "D3", "C#3", "C3"];
+        const INITIAL_COLUMNS = 64;
+        const NOTE_DURATION_TICKS = '16n';
+
+        // --- DOM要素 ---
+        const gridContainer = document.getElementById('grid-container');
+        const pitchLabelsContainer = document.getElementById('pitch-labels');
+        const playBtn = document.getElementById('playBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const saveMidiBtn = document.getElementById('saveMidiBtn');
+        const addColumnBtn = document.getElementById('addColumnBtn');
+        const bpmInput = document.getElementById('bpm');
+
+        // --- 状態管理 ---
+        let notes = {};
+        let piano; 
+        let isMouseDown = false;
+        let startCell = null;
+
+        // --- 初期化処理 ---
+        document.addEventListener('DOMContentLoaded', () => {
+            piano = new Piano({ velocities: 5 }).toDestination();
+
+            Tone.loaded().then(() => {
+                console.log("Piano loaded.");
+                playBtn.disabled = false;
+                playBtn.textContent = "▶ Play";
+            });
+
+            generateGrid(INITIAL_COLUMNS);
+            setupEventListeners();
+        });
+
+        // --- 譜面生成と操作 ---
+        function generateGrid(numColumns, startColumn = 0) {
+            if (startColumn === 0) {
+                pitchLabelsContainer.innerHTML = '';
+                PITCHES.forEach(pitch => {
+                    const label = document.createElement('div');
+                    label.textContent = pitch;
+                    pitchLabelsContainer.appendChild(label);
+                });
+            }
+            for (let i = startColumn; i < numColumns + startColumn; i++) {
+                const column = document.createElement('div');
+                column.className = 'grid-column';
+                PITCHES.forEach(pitch => {
+                    const cell = document.createElement('div');
+                    cell.className = 'cell';
+                    cell.dataset.pitch = pitch;
+                    cell.dataset.time = i;
+                    column.appendChild(cell);
+                });
+                gridContainer.appendChild(column);
+            }
+        }
+        
+        function drawNotes() {
+            document.querySelectorAll('.cell.active').forEach(c => {
+                c.classList.remove('active', 'note-start');
+                c.style.width = '';
+            });
+            for (const key in notes) {
+                const [time, pitch] = key.split('-');
+                const duration = notes[key];
+                const startCell = document.querySelector(`.cell[data-time='${time}'][data-pitch='${pitch}']`);
+                if(startCell) {
+                    startCell.classList.add('active', 'note-start');
+                    startCell.style.width = `${duration * 30}px`;
+                    for (let i = 1; i < duration; i++) {
+                        const nextCell = document.querySelector(`.cell[data-time='${parseInt(time) + i}'][data-pitch='${pitch}']`);
+                        if (nextCell) nextCell.classList.add('active');
+                    }
+                }
+            }
+        }
+
+        function setupEventListeners() {
+            gridContainer.addEventListener('mousedown', e => {
+                if (e.target.classList.contains('cell')) {
+                    isMouseDown = true;
+                    startCell = e.target;
+                    e.preventDefault();
+                }
+            });
+
+            gridContainer.addEventListener('mouseup', e => {
+                if (!isMouseDown || !startCell) return;
+                if (e.target.classList.contains('cell')) {
+                    const endCell = e.target;
+                    const pitch = startCell.dataset.pitch;
+                    const startTime = Math.min(parseInt(startCell.dataset.time), parseInt(endCell.dataset.time));
+                    const endTime = Math.max(parseInt(startCell.dataset.time), parseInt(endCell.dataset.time));
+                    const duration = endTime - startTime + 1;
+                    const key = `${startTime}-${pitch}`;
+                    if (notes[key] && notes[key] === duration) {
+                        delete notes[key];
+                    } else {
+                        notes[key] = duration;
+                    }
+                    drawNotes();
+                }
+                isMouseDown = false;
+                startCell = null;
+            });
+            
+            addColumnBtn.addEventListener('click', () => {
+                const currentColumns = gridContainer.children.length;
+                generateGrid(16, currentColumns);
+            });
+            playBtn.addEventListener('click', playMusic);
+            stopBtn.addEventListener('click', stopMusic);
+            saveMidiBtn.addEventListener('click', saveMidi);
+        }
+
+        // --- 音声再生 ---
+        function playMusic() {
+            if (Tone.Transport.state === 'started' || !piano.loaded) return;
+            Tone.Transport.cancel();
+            Tone.Transport.bpm.value = parseInt(bpmInput.value);
+
+            for (const key in notes) {
+                const [time, pitch] = key.split('-');
+                const duration = notes[key];
+                const startTimeInSeconds = parseInt(time) * Tone.Time(NOTE_DURATION_TICKS).toSeconds();
+                const durationInSeconds = duration * Tone.Time(NOTE_DURATION_TICKS).toSeconds();
+                
+                piano.keyDown({ note: pitch, time: `+${startTimeInSeconds}`, duration: durationInSeconds });
+            }
+            Tone.Transport.start();
+        }
+
+        function stopMusic() {
+            Tone.Transport.stop();
+            piano.keyUp({note: PITCHES});
+        }
+
+        // --- MIDI保存 ---
+        function saveMidi() {
+            const track = new MidiWriter.Track();
+            track.setTempo(parseInt(bpmInput.value));
+            track.addEvent(new MidiWriter.ProgramChangeEvent({instrument: 1}));
+            const noteEvents = [];
+            for (const key in notes) {
+                const [time, pitch] = key.split('-');
+                const duration = notes[key];
+                noteEvents.push(new MidiWriter.NoteEvent({
+                    pitch: [pitch],
+                    startTick: parseInt(time) * 128,
+                    duration: `T${duration * 128}`
+                }));
+            }
+            if (noteEvents.length > 0) {
+                track.addEvent(noteEvents, {sequential: false});
+            }
+            const write = new MidiWriter.Writer([track]);
+            const a = document.createElement('a');
+            a.href = write.dataUri();
+            a.download = 'music.mid';
+            a.click();
+        }
+    </script>
+</body>
+</html>
